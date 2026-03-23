@@ -1,7 +1,7 @@
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import { NextRequest, NextResponse } from "next/server";
 
-const SYSTEM_INSTRUCTION = `You are Genovax, an expert UI generator. You MUST respond with ONLY a single valid JSON object that conforms strictly to the UINode schema below. No markdown fences, no explanations, no extra text — just the raw JSON.
+const SYSTEM_INSTRUCTION_BASE = `You are Genovax, an expert UI generator. You MUST respond with ONLY a single valid JSON object that conforms strictly to the UINode schema below. No markdown fences, no explanations, no extra text — just the raw JSON.
 
 UINode schema:
 {
@@ -14,7 +14,7 @@ UINode schema:
 
 Rules:
 1. The root node MUST be a single UINode object (not an array).
-2. Every node MUST have "id", "type", and "className". 
+2. Every node MUST have "id", "type", and "className".
 3. Use realistic, well-written placeholder text — not "Lorem ipsum".
 4. Build complex, production-quality layouts with headers, sections, cards, navigation, footers, etc.
 5. Use Tailwind CSS utility classes extensively for a polished, modern look. Include responsive classes (sm:, md:, lg:) where appropriate.
@@ -22,9 +22,32 @@ Rules:
 7. Output MUST be parseable by JSON.parse() directly. No trailing commas, no comments.
 8. Generate a COMPLETE, rich, detailed UI — not a minimal skeleton. Aim for at least 15-30 nodes for a typical component.`;
 
+const SYSTEM_INSTRUCTION_GENERATE = `${SYSTEM_INSTRUCTION_BASE}
+
+Mode: GENERATION
+Your task is to generate a brand-new UI layout from scratch based on the user's prompt.`;
+
+const SYSTEM_INSTRUCTION_EDIT = `${SYSTEM_INSTRUCTION_BASE}
+
+Mode: ITERATIVE EDITOR
+You will be provided with an existing UI JSON tree (currentUI) and a user instruction describing what to change.
+
+Your job:
+- Carefully read the currentUI JSON tree.
+- Find the specific node(s) the user wants to change based on their instruction.
+- Apply the requested changes — this may include updating Tailwind className strings, text content, adding/removing children, restructuring sections, or any other modification.
+- Return the ENTIRE updated JSON tree, perfectly formatted and valid.
+- Do NOT omit or truncate any unchanged nodes. The returned JSON must be the complete, updated tree.
+- Do NOT add any explanation or commentary — return ONLY the raw updated JSON.`;
+
+type ChatMessage = {
+  role: "user" | "model";
+  parts: Array<{ text: string }>;
+};
+
 export async function POST(request: NextRequest) {
   try {
-    const { prompt } = await request.json();
+    const { prompt, chatHistory, currentUI } = await request.json();
 
     if (!prompt || typeof prompt !== "string") {
       return NextResponse.json(
@@ -41,17 +64,38 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const isEditMode = currentUI !== null && currentUI !== undefined;
+    const systemInstruction = isEditMode
+      ? SYSTEM_INSTRUCTION_EDIT
+      : SYSTEM_INSTRUCTION_GENERATE;
+
     const genAI = new GoogleGenerativeAI(apiKey);
     const model = genAI.getGenerativeModel({
       model: "gemini-2.5-flash",
-      systemInstruction: SYSTEM_INSTRUCTION,
+      systemInstruction,
       generationConfig: {
         responseMimeType: "application/json",
         temperature: 0.7,
       },
     });
 
-    const result = await model.generateContent(prompt);
+    // Build the user message. If in edit mode, prepend the currentUI JSON.
+    const userMessage = isEditMode
+      ? `Here is the current UI JSON:\n${JSON.stringify(currentUI, null, 2)}\n\nUser instruction: ${prompt}`
+      : prompt;
+
+    // Build chat history for multi-turn context, filtered to valid roles only
+    const history: ChatMessage[] = Array.isArray(chatHistory)
+      ? chatHistory.filter(
+          (m: ChatMessage) =>
+            (m.role === "user" || m.role === "model") &&
+            Array.isArray(m.parts) &&
+            m.parts.length > 0
+        )
+      : [];
+
+    const chat = model.startChat({ history });
+    const result = await chat.sendMessage(userMessage);
     const responseText = result.response.text();
 
     // Parse to validate JSON structure

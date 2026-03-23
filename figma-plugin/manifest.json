@@ -1,0 +1,16 @@
+{
+  "name": "Genovax Connect",
+  "id": "genovax-connect-local",
+  "api": "1.0.0",
+  "main": "code.js",
+  "ui": "ui.html",
+  "editorType": [
+    "figma"
+  ],
+  "networkAccess": {
+    "allowedDomains": [
+      "*"
+    ],
+    "reasoning": "Needs to fetch AI-generated JSON UI payloads from the local Genovax Next.js server."
+  }
+}

@@ -3,12 +3,27 @@
 import { useState, FormEvent, useRef, useEffect } from "react";
 import GenovaxRenderer, { UINode } from "@/components/GenovaxRenderer";
 
+type Message = {
+  role: "user" | "assistant";
+  content: string;
+};
+
+// Convert our local Message format to the Gemini chat history format
+function toGeminiHistory(messages: Message[]) {
+  return messages.map((m) => ({
+    role: m.role === "user" ? "user" : "model",
+    parts: [{ text: m.content }],
+  }));
+}
+
 export default function GenovaxPage() {
   const [chatInput, setChatInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [uiData, setUiData] = useState<UINode | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [messages, setMessages] = useState<Message[]>([]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const chatEndRef = useRef<HTMLDivElement>(null);
 
   // Auto-resize textarea
   useEffect(() => {
@@ -19,11 +34,21 @@ export default function GenovaxPage() {
     }
   }, [chatInput]);
 
+  // Scroll sidebar chat to bottom when messages update
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [messages]);
+
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     const prompt = chatInput.trim();
     if (!prompt || loading) return;
 
+    // Optimistically append the user message
+    const userMessage: Message = { role: "user", content: prompt };
+    const updatedMessages = [...messages, userMessage];
+    setMessages(updatedMessages);
+    setChatInput("");
     setLoading(true);
     setError(null);
 
@@ -31,20 +56,38 @@ export default function GenovaxPage() {
       const res = await fetch("/api/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt }),
+        body: JSON.stringify({
+          prompt,
+          chatHistory: toGeminiHistory(messages), // history BEFORE this message
+          currentUI: uiData,                       // null on first gen, existing tree on edits
+        }),
       });
 
       const data = await res.json();
 
       if (!res.ok) {
         setError(data.error || "Generation failed.");
+        // Append a failure assistant message
+        setMessages((prev) => [
+          ...prev,
+          { role: "assistant", content: `⚠️ Error: ${data.error || "Generation failed."}` },
+        ]);
         return;
       }
 
       setUiData(data.ui);
-      setChatInput("");
+      // Append success assistant message
+      setMessages((prev) => [
+        ...prev,
+        { role: "assistant", content: uiData ? "✅ UI updated!" : "✅ UI generated!" },
+      ]);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Network error.");
+      const msg = err instanceof Error ? err.message : "Network error.";
+      setError(msg);
+      setMessages((prev) => [
+        ...prev,
+        { role: "assistant", content: `⚠️ Error: ${msg}` },
+      ]);
     } finally {
       setLoading(false);
     }
@@ -57,28 +100,78 @@ export default function GenovaxPage() {
     }
   }
 
+  function handleNewChat() {
+    setUiData(null);
+    setError(null);
+    setChatInput("");
+    setMessages([]);
+  }
+
   return (
     <div className="flex h-screen w-full bg-[#1A1A1C] text-gray-200">
       {/* ─── Sidebar ─── */}
       <aside className="w-[260px] border-r border-white/5 bg-[#141415] flex flex-col p-3 flex-shrink-0 relative z-20">
         <button
-          onClick={() => { setUiData(null); setError(null); setChatInput(""); }}
-          className="flex items-center justify-between text-sm text-gray-200 hover:bg-white/5 p-2.5 rounded-xl transition-colors w-full mb-6 font-medium shadow-sm border border-white/5"
+          onClick={handleNewChat}
+          className="flex items-center justify-between text-sm text-gray-200 hover:bg-white/5 p-2.5 rounded-xl transition-colors w-full mb-4 font-medium shadow-sm border border-white/5"
         >
           <div className="flex items-center gap-2">
-            <svg className="w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" /></svg>
+            <svg className="w-4 h-4 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
+            </svg>
             <span>New Chat</span>
           </div>
-          <svg className="w-4 h-4 opacity-50" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
+          <svg className="w-4 h-4 opacity-50" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
+          </svg>
         </button>
 
-        <div className="flex-1 overflow-y-auto space-y-1 pr-1">
-          <div className="text-[11px] font-semibold text-gray-500 mb-3 px-2 mt-2 tracking-widest uppercase">Today</div>
-          {[1, 2, 3].map((i) => (
-            <button key={i} className="flex items-center gap-2 text-sm text-gray-400 hover:text-gray-200 hover:bg-white/5 p-2 rounded-lg transition-colors w-full text-left">
-              <span className="truncate flex-1">Genovax UI draft {i}</span>
-            </button>
-          ))}
+        {/* ─── Chat History ─── */}
+        <div className="flex-1 overflow-y-auto flex flex-col gap-2 pr-1 scroll-smooth">
+          {messages.length === 0 ? (
+            <div className="flex flex-col items-center justify-center h-full text-center px-4 py-8">
+              <div className="w-10 h-10 rounded-xl bg-white/[0.03] border border-white/[0.06] flex items-center justify-center mb-3">
+                <svg className="w-5 h-5 text-gray-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
+                </svg>
+              </div>
+              <p className="text-[12px] text-gray-500 leading-relaxed">
+                Your conversation will appear here after you send your first message.
+              </p>
+            </div>
+          ) : (
+            messages.map((msg, idx) => (
+              <div
+                key={idx}
+                className={`flex flex-col gap-0.5 ${msg.role === "user" ? "items-end" : "items-start"}`}
+              >
+                <span className="text-[10px] font-semibold tracking-wider uppercase px-1 text-gray-500">
+                  {msg.role === "user" ? "You" : "Genovax"}
+                </span>
+                <div
+                  className={`max-w-[210px] px-3 py-2 rounded-2xl text-[13px] leading-snug break-words shadow-sm ${
+                    msg.role === "user"
+                      ? "bg-indigo-600/80 text-white rounded-tr-sm"
+                      : "bg-white/[0.06] border border-white/[0.07] text-gray-300 rounded-tl-sm"
+                  }`}
+                >
+                  {msg.content}
+                </div>
+              </div>
+            ))
+          )}
+          {/* Loading indicator in chat */}
+          {loading && (
+            <div className="flex flex-col gap-0.5 items-start">
+              <span className="text-[10px] font-semibold tracking-wider uppercase px-1 text-gray-500">Genovax</span>
+              <div className="bg-white/[0.06] border border-white/[0.07] text-gray-400 px-3 py-2 rounded-2xl rounded-tl-sm text-[13px] flex items-center gap-1.5">
+                <span className="w-1.5 h-1.5 rounded-full bg-gray-400 animate-bounce [animation-delay:0ms]" />
+                <span className="w-1.5 h-1.5 rounded-full bg-gray-400 animate-bounce [animation-delay:150ms]" />
+                <span className="w-1.5 h-1.5 rounded-full bg-gray-400 animate-bounce [animation-delay:300ms]" />
+              </div>
+            </div>
+          )}
+          <div ref={chatEndRef} />
         </div>
 
         <div className="mt-auto pt-3 border-t border-white/5">
@@ -114,12 +207,13 @@ export default function GenovaxPage() {
           {loading && (
             <div className="absolute inset-0 flex items-center justify-center z-30 bg-[#1E1E20]/80 backdrop-blur-sm">
               <div className="flex flex-col items-center gap-4">
-                {/* Spinner */}
                 <div className="relative w-12 h-12">
                   <div className="absolute inset-0 rounded-full border-2 border-white/5"></div>
                   <div className="absolute inset-0 rounded-full border-2 border-transparent border-t-blue-500 animate-spin"></div>
                 </div>
-                <div className="text-sm text-gray-400 font-medium animate-pulse">Generating your UI…</div>
+                <div className="text-sm text-gray-400 font-medium animate-pulse">
+                  {uiData ? "Updating your UI…" : "Generating your UI…"}
+                </div>
               </div>
             </div>
           )}
@@ -144,7 +238,9 @@ export default function GenovaxPage() {
             <div className="absolute inset-0 flex items-center justify-center">
               <div className="text-center text-gray-500 opacity-60 flex flex-col items-center">
                 <div className="w-16 h-16 rounded-2xl bg-white/[0.02] border border-white/[0.05] flex items-center justify-center mb-5 rotate-3 hover:rotate-0 transition-transform duration-500 shadow-2xl">
-                  <svg className="w-8 h-8 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1} d="M19.428 15.428a2 2 0 00-1.022-.547l-2.387-.477a6 6 0 00-3.86.517l-.318.158a6 6 0 01-3.86.517L6.05 15.21a2 2 0 00-1.806.547M8 4h8l-1 1v5.172a2 2 0 00.586 1.414l5 5c1.26 1.26.367 3.414-1.415 3.414H4.828c-1.782 0-2.674-2.154-1.414-3.414l5-5A2 2 0 009 10.172V5L8 4z" /></svg>
+                  <svg className="w-8 h-8 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1} d="M19.428 15.428a2 2 0 00-1.022-.547l-2.387-.477a6 6 0 00-3.86.517l-.318.158a6 6 0 01-3.86.517L6.05 15.21a2 2 0 00-1.806.547M8 4h8l-1 1v5.172a2 2 0 00.586 1.414l5 5c1.26 1.26.367 3.414-1.415 3.414H4.828c-1.782 0-2.674-2.154-1.414-3.414l5-5A2 2 0 009 10.172V5L8 4z" />
+                  </svg>
                 </div>
                 <p className="text-[15px] font-medium tracking-wide text-gray-300">How can I help you design today?</p>
                 <p className="text-sm mt-1.5 max-w-sm text-gray-500/80">Describe the component you want to build and it will render in this canvas.</p>
@@ -165,7 +261,7 @@ export default function GenovaxPage() {
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
                 onKeyDown={handleKeyDown}
-                placeholder="Ask Genovax to build an interface..."
+                placeholder={uiData ? "Ask Genovax to update the UI…" : "Ask Genovax to build an interface..."}
                 className="w-full bg-transparent text-gray-100 placeholder-gray-500 p-4 pt-5 min-h-[60px] max-h-[200px] resize-none focus:outline-none rounded-t-2xl sm:text-[15px] leading-relaxed"
                 rows={1}
                 disabled={loading}
@@ -178,6 +274,12 @@ export default function GenovaxPage() {
                   <button type="button" className="text-gray-400 hover:text-gray-200 hover:bg-white/5 p-2 rounded-xl transition-colors" title="Code snippet">
                     <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4" /></svg>
                   </button>
+                  {/* Context badge shown when in edit mode */}
+                  {uiData && (
+                    <span className="ml-2 text-[11px] px-2 py-0.5 rounded-full bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 font-medium">
+                      Edit mode
+                    </span>
+                  )}
                 </div>
 
                 <button
